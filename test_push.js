@@ -119,7 +119,9 @@ async function main() {
   // 4. Isi dokumen inbox lengkap.
   const notif = await db.collection(KOLEKSI_NOTIF).where('refId', '==', TAG).get();
   check('dua dokumen inbox tercipta', notif.size === 2, 'jumlah=' + notif.size);
-  const n = notif.docs.length ? notif.docs[0].data() : {};
+  // Cari dokumen milik uidA; urutan hasil query tidak dijamin.
+  const dokA = notif.docs.find((d) => d.data().userId === uidA);
+  const n = dokA ? dokA.data() : {};
   check('field wajib ada & benar',
     n.userId === uidA && n.read === false && n.readAt === null &&
     n.title === 'Uji Push A' && n.type === 'info' && !!n.createdAt,

@@ -33,13 +33,16 @@ function batasiLaju({ jendelaMs = 60_000, maks = 60, nama = 'umum' } = {}) {
   if (typeof pembersih.unref === 'function') pembersih.unref();
 
   return function pembatas(req, res, next) {
+    // Kunci pembatas: UID bila ada, kalau tidak IP.
+    const uid = req.pengguna?.uid || req.admin?.uid;
     const ip = req.ip || req.socket?.remoteAddress || 'tanpa-ip';
+    const kunci = uid ? `uid:${uid}` : `ip:${ip}`;
     const sekarang = Date.now();
-    let catatan = buku.get(ip);
+    let catatan = buku.get(kunci);
 
     if (!catatan || sekarang - catatan.mulai > jendelaMs) {
       catatan = { jumlah: 0, mulai: sekarang };
-      buku.set(ip, catatan);
+      buku.set(kunci, catatan);
     }
 
     catatan.jumlah += 1;

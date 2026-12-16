@@ -69,6 +69,20 @@ function baca(f) {
   }
 }
 
+// Rute kini tersebar di routes/*.js; baca semuanya sebagai satu sumber.
+function bacaSumber() {
+  const daftar = ['server.js', 'lib/konteks.js'];
+  try {
+    for (const f of fs.readdirSync(path.join(AKAR, 'routes'))) {
+      if (f.endsWith('.js')) daftar.push('routes/' + f);
+    }
+  } catch { /* folder routes belum ada */ }
+  return daftar
+    .map((f) => baca(path.join(AKAR, f)))
+    .join('\n')
+    .replace(/router\.(get|post|put|delete|patch)\(/g, 'app.$1(');
+}
+
 const relatif = (f) => path.relative(AKAR, f).replace(/\\/g, '/');
 
 // 1. Kredensial tertanam
@@ -91,7 +105,13 @@ function cekKredensial() {
     if (nama === '.env') continue; // berkas lokal, tidak ikut repo
     const isi = baca(f);
     for (const p of pola) {
-      if (p.re.test(isi)) temuan.push(`${nama} → ${p.nama}`);
+      const cocok = isi.match(p.re);
+      if (!cocok) continue;
+      // Placeholder di dokumentasi (mis. SB-Mid-server-xxxxxxxx) bukan rahasia.
+      if (/^(?:x+|\.\.\.|placeholder|<.*>)$/i.test(cocok[0].replace(/^SB-Mid-(server|client)-/, ''))) {
+        continue;
+      }
+      temuan.push(`${nama} → ${p.nama}`);
     }
   }
 
@@ -105,21 +125,26 @@ function cekKredensial() {
 // 2. Rute admin tanpa penjaga
 
 function cekRute() {
-  const server = baca(path.join(AKAR, 'server.js'));
+  const server = bacaSumber();
   if (!server) {
-    catat('WARN', 'server.js tidak ditemukan', 'lewati pemeriksaan rute');
+    catat('WARN', 'sumber rute tidak ditemukan', 'lewati pemeriksaan rute');
     return;
   }
 
   const rute = [...server.matchAll(/app\.(get|post|put|delete|patch)\(\s*'([^']+)'/g)];
-  const publikSah = new Set(['/', '/midtrans-webhook']);
+  // /public-keys memang publik: isinya hanya kunci publik untuk verifikasi
+  // tiket offline, aman dibaca siapa pun.
+  const publikSah = new Set(['/', '/midtrans-webhook', '/public-keys']);
 
   const tanpaPenjaga = [];
   let jumlahAdmin = 0;
   let jumlahPengguna = 0;
 
   for (const m of rute) {
-    const badan = server.slice(m.index, m.index + 400);
+    // Ambil sampai akhir baris pendaftaran rute saja. Membaca 400 karakter
+    // ke depan ikut menyerap rute berikutnya dan membuat hitungannya salah.
+    const akhirBaris = server.indexOf('\n', m.index);
+    const badan = server.slice(m.index, akhirBaris < 0 ? undefined : akhirBaris);
     const adaAdmin = badan.includes('wajibAdmin');
     const adaPengguna = badan.includes('wajibPengguna');
     if (adaAdmin) jumlahAdmin += 1;
@@ -187,7 +212,7 @@ function cekSinkInjeksi() {
 // 4. Konfigurasi express
 
 function cekKonfigurasi() {
-  const server = baca(path.join(AKAR, 'server.js'));
+  const server = bacaSumber();
 
   if (/express\.json\(\s*\{[^}]*limit/.test(server)) {
     catat('PASS', 'Body JSON dibatasi ukurannya');
