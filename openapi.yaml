@@ -1,0 +1,790 @@
+openapi: 3.0.3
+info:
+  title: SoundWave Backend API
+  version: 2.1.0
+  description: |
+    Backend Express untuk aplikasi tiket konser SoundWave.
+
+    Backend ini memegang semua keputusan uang: memotong stok, membuat tagihan
+    Midtrans, menerima webhook pembayaran, menerbitkan tiket bertanda tangan
+    Ed25519, dan menerima hasil pindai gerbang. Aplikasi Flutter membaca
+    Firestore langsung untuk tampilan, tetapi tidak pernah menulis apa pun
+    yang menyangkut harga atau stok.
+
+    ## Autentikasi
+    Setiap rute pengguna membutuhkan Firebase ID token pada header
+    `Authorization: Bearer <token>`. Rute `/admin/*` membutuhkan hal yang sama
+    ditambah peran `admin` atau `super_admin` pada dokumen `users/{uid}`.
+
+    Pengecualian: `GET /`, `GET /public-keys`, dan `POST /midtrans-webhook`.
+    Webhook tidak memakai token melainkan tanda tangan SHA-512.
+
+    ## Pembatas laju
+    Dikunci per UID, dipasang setelah autentikasi. Melebihi kuota
+    mengembalikan 429.
+
+    | Kelompok | Kuota |
+    |---|---|
+    | Pembuatan transaksi | 30/menit |
+    | Rute admin | 60/menit |
+    | `/sweep-expired` | 10/menit |
+    | Webhook (per IP) | 120/menit |
+
+    ## Konvensi galat
+    Semua galat berbentuk `{ "success": false, "message": "..." }`.
+    Kode status: 400 permintaan tidak sah, 401 token tidak ada atau tidak sah,
+    403 bukan milik atau bukan admin, 404 tidak ditemukan,
+    409 konflik (stok habis, sudah diproses), 422 harga tidak valid,
+    429 kuota habis, 500 galat server, 502 payment gateway gagal.
+
+servers:
+  - url: http://localhost:3000
+    description: Pengembangan lokal
+  - url: https://xxx.trycloudflare.com
+    description: Tunnel Cloudflare (alamat berubah tiap sesi)
+
+tags:
+  - name: Publik
+    description: Tidak membutuhkan token
+  - name: Transaksi
+    description: Pembuatan pesanan dan pemotongan stok
+  - name: Pembayaran
+    description: Pembuatan tagihan Midtrans
+  - name: Pesanan
+    description: Status dan simulasi pelunasan
+  - name: Tiket
+    description: Sinkronisasi hasil pindai gerbang
+  - name: Promo
+    description: Validasi dan pengelolaan kode promo
+  - name: Refund
+    description: Pengajuan dan keputusan refund
+  - name: Admin
+    description: Membutuhkan peran admin atau super_admin
+  - name: Webhook
+    description: Dipanggil Midtrans, bukan pengguna
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: Firebase ID token
+      description: |
+        Firebase ID token dari aplikasi. Server memverifikasinya lewat
+        `admin.auth().verifyIdToken()` lalu membaca peran di `users/{uid}`.
+
+  schemas:
+    Galat:
+      type: object
+      required: [success, message]
+      properties:
+        success:
+          type: boolean
+          example: false
+        message:
+          type: string
+          example: Stok tidak mencukupi
+
+    RincianHarga:
+      type: object
+      properties:
+        subtotal: { type: integer, example: 155000 }
+        kodePromo: { type: string, nullable: true, example: PROMO10 }
+        diskon: { type: integer, example: 15500 }
+        pajak: { type: integer, example: 13950 }
+        biayaLayananPersen: { type: number, example: 5 }
+        biayaLayananTetap: { type: integer, example: 5000 }
+        totalHarga: { type: integer, example: 158450 }
+
+    Pesanan:
+      type: object
+      properties:
+        id: { type: string }
+        userId: { type: string }
+        idTiket: { type: string }
+        idKonser: { type: string }
+        jumlahTiket: { type: integer, minimum: 1, maximum: 5 }
+        kodeBooking: { type: string, example: SW-A1B2C3 }
+        status:
+          type: string
+          enum: [PENDING, RESERVED, AKTIF, TERPAKAI, EXPIRED, CANCELLED, REFUND_REQUESTED, REFUNDED]
+        stokDipotong: { type: boolean }
+        stokDilepas: { type: boolean }
+        totalHarga: { type: integer }
+        reservedUntil: { type: string, format: date-time }
+
+    Tiket:
+      type: object
+      properties:
+        id: { type: string }
+        idKonser: { type: string }
+        kategori: { type: string, example: Festival }
+        harga: { type: integer, example: 155000 }
+        stok: { type: integer }
+        terjual: { type: integer }
+        revisionCounter: { type: integer }
+
+    ScanOffline:
+      type: object
+      required: [scanId, ticketId]
+      properties:
+        scanId:
+          type: string
+          description: Kunci idempotensi; scanId yang sama tidak diproses dua kali
+        ticketId: { type: string }
+        orderId: { type: string }
+        scannedAt: { type: string, format: date-time }
+        gateId: { type: string }
+        deviceId: { type: string }
+
+    Refund:
+      type: object
+      properties:
+        id: { type: string }
+        orderId: { type: string }
+        userId: { type: string }
+        amount: { type: integer }
+        alasan: { type: string }
+        status:
+          type: string
+          enum: [PENDING, APPROVED, REJECTED]
+        alasanReject: { type: string, nullable: true }
+
+  responses:
+    TidakAdaToken:
+      description: Token tidak disertakan atau tidak sah
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Galat' }
+          example: { success: false, message: Rute ini butuh login. Sertakan ID token Firebase. }
+    BukanMilik:
+      description: Sumber daya ada tetapi milik akun lain
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Galat' }
+          example: { success: false, message: Pesanan ini bukan milik akun Anda }
+    TidakDitemukan:
+      description: Sumber daya tidak ditemukan
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Galat' }
+          example: { success: false, message: Pesanan tidak ditemukan }
+    BukanAdmin:
+      description: Token sah tetapi peran bukan admin
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Galat' }
+          example: { success: false, message: Rute ini hanya untuk admin }
+    KuotaHabis:
+      description: Terlalu banyak permintaan
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Galat' }
+          example: { success: false, message: Terlalu banyak permintaan. Coba lagi sebentar. }
+    GalatServer:
+      description: Galat internal server
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Galat' }
+
+security:
+  - bearerAuth: []
+
+paths:
+  /:
+    get:
+      tags: [Publik]
+      summary: Health check
+      security: []
+      description: Dipakai untuk memastikan server hidup. Tidak menyentuh Firestore.
+      responses:
+        '200':
+          description: Server hidup
+          content:
+            application/json:
+              example:
+                status: ok
+                service: SoundWave Backend
+                midtrans: sandbox
+                timestamp: '2025-12-15T12:00:00.000Z'
+
+  /public-keys:
+    get:
+      tags: [Publik]
+      summary: Manifest kunci publik untuk verifikasi tiket offline
+      security: []
+      description: |
+        Aplikasi memakai endpoint ini untuk memperbarui key ring tanpa build
+        ulang APK. Isinya hanya kunci publik — aman dibaca siapa pun.
+      responses:
+        '200':
+          description: Kunci publik aktif dan daftar kunci yang dicabut
+          content:
+            application/json:
+              example:
+                aktif: v3
+                kunci: { v3: '850e6f04...1aea' }
+                dicabut: [v0, v1, v2]
+
+  /create-transaction:
+    post:
+      tags: [Transaksi]
+      summary: Buat tagihan Midtrans Snap untuk pesanan
+      description: |
+        Nominal dihitung ulang dari database. Bila berbeda dari yang tersimpan,
+        dokumen pesanan diperbaiki dan selisihnya dicatat di log.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [orderId]
+              properties:
+                orderId: { type: string }
+      responses:
+        '200':
+          description: Transaksi dibuat
+          content:
+            application/json:
+              example:
+                success: true
+                token: snap-token
+                redirect_url: 'https://app.sandbox.midtrans.com/snap/v2/vtweb/...'
+                order_id: order-123
+        '400': { description: orderId tidak disertakan }
+        '401': { $ref: '#/components/responses/TidakAdaToken' }
+        '403': { $ref: '#/components/responses/BukanMilik' }
+        '404': { $ref: '#/components/responses/TidakDitemukan' }
+        '409': { description: Pesanan sudah dibayar atau sudah kedaluwarsa }
+        '429': { $ref: '#/components/responses/KuotaHabis' }
+        '500': { $ref: '#/components/responses/GalatServer' }
+
+  /checkout-atomic:
+    post:
+      tags: [Transaksi]
+      summary: Pesan tiket dan potong stok dalam satu transaksi
+      description: |
+        Operasi paling kritis. Di dalam satu `runTransaction`: periksa
+        `revisionCounter`, pastikan stok cukup, kurangi stok, naikkan
+        `terjual`, lalu tulis pesanan berstatus `RESERVED`.
+
+        Dua pengguna yang membeli tiket terakhir bersamaan: satu berhasil
+        (200), satu menerima 409. Stok tidak pernah menjadi negatif.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [orderId, ticketId, jumlahTiket]
+              properties:
+                orderId: { type: string }
+                ticketId: { type: string }
+                jumlahTiket:
+                  type: integer
+                  minimum: 1
+                  maximum: 5
+                  description: Dibatasi server; batas 5 tidak hanya di UI
+                revisionCounter:
+                  type: integer
+                  description: Nomor revisi tiket yang dilihat klien
+                kodePromo: { type: string }
+      responses:
+        '200':
+          description: Stok terpotong, pesanan RESERVED
+          content:
+            application/json:
+              example:
+                success: true
+                orderId: order-123
+                status: RESERVED
+                rincian: { subtotal: 155000, diskon: 0, pajak: 15500, totalHarga: 175500 }
+        '400': { description: Jumlah tiket di luar 1–5 atau field wajib kosong }
+        '401': { $ref: '#/components/responses/TidakAdaToken' }
+        '403': { $ref: '#/components/responses/BukanMilik' }
+        '404': { description: Tiket tidak ditemukan }
+        '409': { description: Stok tidak mencukupi, atau revisi tiket sudah berubah }
+        '429': { $ref: '#/components/responses/KuotaHabis' }
+        '500': { $ref: '#/components/responses/GalatServer' }
+
+  /create-va:
+    post:
+      tags: [Pembayaran]
+      summary: Buat tagihan Virtual Account
+      description: Memanggil `loadOrderForCharge` — memeriksa kepemilikan dan menghitung ulang nominal.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [orderId, bank]
+              properties:
+                orderId: { type: string }
+                bank:
+                  type: string
+                  enum: [bca, bni, bri, mandiri, permata, cimb]
+      responses:
+        '200':
+          description: Nomor VA dan instruksi pembayaran
+        '400': { description: bank tidak dikenal }
+        '401': { $ref: '#/components/responses/TidakAdaToken' }
+        '403': { $ref: '#/components/responses/BukanMilik' }
+        '404': { $ref: '#/components/responses/TidakDitemukan' }
+        '429': { $ref: '#/components/responses/KuotaHabis' }
+        '502': { description: Midtrans gagal membuat tagihan }
+
+  /create-gopay:
+    post:
+      tags: [Pembayaran]
+      summary: Buat tagihan GoPay
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [orderId]
+              properties:
+                orderId: { type: string }
+      responses:
+        '200': { description: Tautan pembayaran GoPay }
+        '400': { description: orderId tidak disertakan }
+        '401': { $ref: '#/components/responses/TidakAdaToken' }
+        '403': { $ref: '#/components/responses/BukanMilik' }
+        '404': { $ref: '#/components/responses/TidakDitemukan' }
+        '429': { $ref: '#/components/responses/KuotaHabis' }
+        '502': { description: Midtrans gagal membuat tagihan }
+
+  /create-qris:
+    post:
+      tags: [Pembayaran]
+      summary: Buat tagihan QRIS
+      description: Mengembalikan string QR dan URL gambar QR.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [orderId]
+              properties:
+                orderId: { type: string }
+      responses:
+        '200': { description: QR string dan URL gambar }
+        '400': { description: orderId tidak disertakan }
+        '401': { $ref: '#/components/responses/TidakAdaToken' }
+        '403': { $ref: '#/components/responses/BukanMilik' }
+        '404': { $ref: '#/components/responses/TidakDitemukan' }
+        '429': { $ref: '#/components/responses/KuotaHabis' }
+        '502': { description: Midtrans gagal membuat tagihan }
+
+  /poll-payment:
+    post:
+      tags: [Pembayaran]
+      summary: Periksa status pembayaran ke Midtrans
+      description: |
+        Dipakai aplikasi saat pengguna menunggu pembayaran selesai. Memeriksa
+        kepemilikan sebelum menanyakan status ke Midtrans.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [orderId]
+              properties:
+                orderId: { type: string }
+      responses:
+        '200':
+          description: Status pesanan terbaru
+        '400': { description: orderId tidak disertakan }
+        '401': { $ref: '#/components/responses/TidakAdaToken' }
+        '403': { $ref: '#/components/responses/BukanMilik' }
+        '404': { $ref: '#/components/responses/TidakDitemukan' }
+        '500': { $ref: '#/components/responses/GalatServer' }
+
+  /check-status/{orderId}:
+    get:
+      tags: [Pesanan]
+      summary: Ambil status pesanan dari Firestore
+      parameters:
+        - name: orderId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Status pesanan }
+        '401': { $ref: '#/components/responses/TidakAdaToken' }
+        '403': { $ref: '#/components/responses/BukanMilik' }
+        '404': { $ref: '#/components/responses/TidakDitemukan' }
+        '500': { $ref: '#/components/responses/GalatServer' }
+
+  /settle-dev:
+    post:
+      tags: [Pesanan]
+      summary: Simulasi pelunasan tanpa pembayaran (hanya untuk pengujian)
+      description: |
+        Menandai pesanan AKTIF tanpa benar-benar dibayar. **Mati secara
+        default.** Hanya aktif bila `ALLOW_DEV_SETTLE=true` di `.env` dan
+        `MIDTRANS_IS_PRODUCTION` bukan `true`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [orderId]
+              properties:
+                orderId: { type: string }
+      responses:
+        '200': { description: Pesanan ditandai AKTIF }
+        '400': { description: orderId tidak disertakan }
+        '403': { description: Fitur dimatikan, atau bukan milik akun ini }
+        '500': { $ref: '#/components/responses/GalatServer' }
+
+  /sync-offline-scans:
+    post:
+      tags: [Tiket]
+      summary: Terima hasil pindai gerbang dari mode offline
+      description: |
+        **Hanya admin.** Idempoten per `scanId`: scanId yang sudah pernah
+        tercatat di `auditTrail` tidak diproses lagi dan dihitung pada
+        `duplicateCount`. Pemeriksaan dilakukan di dalam `runTransaction`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [scans]
+              properties:
+                scans:
+                  type: array
+                  items: { $ref: '#/components/schemas/ScanOffline' }
+      responses:
+        '200':
+          description: Jumlah scan baru dan duplikat
+          content:
+            application/json:
+              example: { syncedCount: 12, duplicateCount: 2 }
+        '401': { $ref: '#/components/responses/TidakAdaToken' }
+        '403': { $ref: '#/components/responses/BukanAdmin' }
+        '429': { $ref: '#/components/responses/KuotaHabis' }
+        '500': { $ref: '#/components/responses/GalatServer' }
+
+  /notify-event:
+    post:
+      tags: [Tiket]
+      summary: Minta server mengirim notifikasi peristiwa akun
+      description: |
+        Teks notifikasi ditulis di server, bukan dikirim klien, supaya tidak
+        dapat dipalsukan. Hanya peristiwa yang dikenal yang diterima.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [event]
+              properties:
+                event:
+                  type: string
+                  enum: [akun_dibuat, nama_diubah]
+      responses:
+        '200': { description: Notifikasi dikirim ke inbox dan push FCM }
+        '400': { description: Peristiwa tidak dikenali }
+        '401': { $ref: '#/components/responses/TidakAdaToken' }
+        '500': { $ref: '#/components/responses/GalatServer' }
+
+  /validate-promo:
+    post:
+      tags: [Promo]
+      summary: Periksa apakah kode promo berlaku
+      description: Memeriksa masa berlaku, kuota, dan menghitung besar diskon.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kode, idKonser, subtotal]
+              properties:
+                kode: { type: string, example: PROMO10 }
+                idKonser: { type: string }
+                subtotal: { type: number }
+      responses:
+        '200': { description: Status promo dan besar diskon }
+        '400': { description: Field wajib kosong }
+        '401': { $ref: '#/components/responses/TidakAdaToken' }
+        '500': { $ref: '#/components/responses/GalatServer' }
+
+  /request-refund:
+    post:
+      tags: [Refund]
+      summary: Ajukan permintaan refund
+      description: Pesanan menjadi `REFUND_REQUESTED`; keputusan menunggu admin.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [orderId, alasan]
+              properties:
+                orderId: { type: string }
+                alasan: { type: string }
+      responses:
+        '200':
+          description: Refund diajukan
+          content:
+            application/json:
+              example: { success: true, refundId: refund-123, status: PENDING }
+        '400': { description: Field wajib kosong }
+        '401': { $ref: '#/components/responses/TidakAdaToken' }
+        '403': { $ref: '#/components/responses/BukanMilik' }
+        '404': { $ref: '#/components/responses/TidakDitemukan' }
+        '500': { $ref: '#/components/responses/GalatServer' }
+
+  /admin/promo:
+    post:
+      tags: [Admin]
+      summary: Buat kode promo baru
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kode, tipe, nilai]
+              properties:
+                kode: { type: string }
+                tipe: { type: string, enum: [persen, nominal] }
+                nilai: { type: number }
+                idKonser: { type: string }
+                minPembelian: { type: number }
+                maxPakai: { type: integer }
+                berlakuMulai: { type: string, format: date-time }
+                berlakuAkhir: { type: string, format: date-time }
+                deskripsi: { type: string }
+      responses:
+        '200': { description: Promo dibuat }
+        '400': { description: Data promo tidak sah }
+        '401': { $ref: '#/components/responses/TidakAdaToken' }
+        '403': { $ref: '#/components/responses/BukanAdmin' }
+        '409': { description: Kode promo sudah ada }
+        '429': { $ref: '#/components/responses/KuotaHabis' }
+        '500': { $ref: '#/components/responses/GalatServer' }
+
+  /admin/promos:
+    get:
+      tags: [Admin]
+      summary: Daftar seluruh kode promo
+      responses:
+        '200': { description: Daftar promo }
+        '401': { $ref: '#/components/responses/TidakAdaToken' }
+        '403': { $ref: '#/components/responses/BukanAdmin' }
+        '429': { $ref: '#/components/responses/KuotaHabis' }
+        '500': { $ref: '#/components/responses/GalatServer' }
+
+  /admin/promo/{id}:
+    delete:
+      tags: [Admin]
+      summary: Nonaktifkan kode promo
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Promo dinonaktifkan }
+        '401': { $ref: '#/components/responses/TidakAdaToken' }
+        '403': { $ref: '#/components/responses/BukanAdmin' }
+        '404': { $ref: '#/components/responses/TidakDitemukan' }
+        '429': { $ref: '#/components/responses/KuotaHabis' }
+        '500': { $ref: '#/components/responses/GalatServer' }
+
+  /admin/refunds:
+    get:
+      tags: [Admin]
+      summary: Daftar permintaan refund
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema: { type: string, enum: [PENDING, APPROVED, REJECTED] }
+      responses:
+        '200': { description: Daftar refund }
+        '401': { $ref: '#/components/responses/TidakAdaToken' }
+        '403': { $ref: '#/components/responses/BukanAdmin' }
+        '429': { $ref: '#/components/responses/KuotaHabis' }
+        '500': { $ref: '#/components/responses/GalatServer' }
+
+  /admin/refund/approve:
+    post:
+      tags: [Admin]
+      summary: Setujui permintaan refund
+      description: |
+        Satu transaksi: status refund, status pesanan, dan pemulihan stok.
+        Refund yang sudah diputuskan ditolak sehingga approve ganda tidak
+        memulihkan stok dua kali. Tiket yang sudah pernah discan tidak
+        mengembalikan stok. Pengembalian dana dilakukan manual oleh admin.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refundId]
+              properties:
+                refundId: { type: string }
+                orderId:
+                  type: string
+                  description: Opsional; diambil dari dokumen refund bila kosong
+      responses:
+        '200': { description: Refund disetujui }
+        '400': { description: refundId tidak disertakan }
+        '401': { $ref: '#/components/responses/TidakAdaToken' }
+        '403': { $ref: '#/components/responses/BukanAdmin' }
+        '404': { description: Refund atau pesanan tidak ditemukan }
+        '409': { description: Refund sudah diputuskan sebelumnya }
+        '429': { $ref: '#/components/responses/KuotaHabis' }
+        '500': { $ref: '#/components/responses/GalatServer' }
+
+  /admin/refund/reject:
+    post:
+      tags: [Admin]
+      summary: Tolak permintaan refund
+      description: Tiket kembali aktif dan dapat discan lagi.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refundId, alasanReject]
+              properties:
+                refundId: { type: string }
+                alasanReject: { type: string }
+      responses:
+        '200': { description: Refund ditolak }
+        '400': { description: Field wajib kosong }
+        '401': { $ref: '#/components/responses/TidakAdaToken' }
+        '403': { $ref: '#/components/responses/BukanAdmin' }
+        '404': { $ref: '#/components/responses/TidakDitemukan' }
+        '429': { $ref: '#/components/responses/KuotaHabis' }
+        '500': { $ref: '#/components/responses/GalatServer' }
+
+  /approve-refund:
+    post:
+      tags: [Admin]
+      summary: Alias lama dari /admin/refund/approve
+      deprecated: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refundId]
+              properties:
+                refundId: { type: string }
+      responses:
+        '200': { description: Refund disetujui }
+        '401': { $ref: '#/components/responses/TidakAdaToken' }
+        '403': { $ref: '#/components/responses/BukanAdmin' }
+
+  /reject-refund:
+    post:
+      tags: [Admin]
+      summary: Alias lama dari /admin/refund/reject
+      deprecated: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refundId, alasanReject]
+              properties:
+                refundId: { type: string }
+                alasanReject: { type: string }
+      responses:
+        '200': { description: Refund ditolak }
+        '401': { $ref: '#/components/responses/TidakAdaToken' }
+        '403': { $ref: '#/components/responses/BukanAdmin' }
+
+  /invoice/{orderId}:
+    get:
+      tags: [Pesanan]
+      summary: Data invoice untuk pesanan
+      parameters:
+        - name: orderId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: Data invoice }
+        '401': { $ref: '#/components/responses/TidakAdaToken' }
+        '403': { $ref: '#/components/responses/BukanMilik' }
+        '404': { $ref: '#/components/responses/TidakDitemukan' }
+        '500': { $ref: '#/components/responses/GalatServer' }
+
+  /sweep-expired:
+    post:
+      tags: [Pesanan]
+      summary: Sapu reservasi yang jendela bayarnya sudah lewat
+      description: |
+        Hanya menyapu reservasi yang **sudah** kedaluwarsa, jadi aman dipicu
+        pengguna. Aplikasi memanggilnya saat hitungan waktu di layar tiket
+        menyentuh nol. Penyapu otomatis juga berjalan tiap 30 detik.
+      responses:
+        '200':
+          description: Ringkasan hasil penyapuan
+          content:
+            application/json:
+              example: { success: true, diperiksa: 4, kedaluwarsa: 2, stokDilepas: 2 }
+        '401': { $ref: '#/components/responses/TidakAdaToken' }
+        '429': { $ref: '#/components/responses/KuotaHabis' }
+        '500': { $ref: '#/components/responses/GalatServer' }
+
+  /midtrans-webhook:
+    post:
+      tags: [Webhook]
+      summary: Notifikasi pembayaran dari Midtrans
+      security: []
+      description: |
+        Tidak memakai token. Keaslian dibuktikan dengan tanda tangan:
+
+        `SHA-512(order_id + status_code + gross_amount + server_key)`
+
+        Dibandingkan memakai `timingSafeEqual`. Nominal `gross_amount` juga
+        dicocokkan dengan pesanan — tanda tangan yang sah untuk nominal
+        berbeda tetap ditolak.
+
+        Idempoten: notifikasi yang sama dapat datang dua kali tanpa
+        memproses dua kali.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [order_id, status_code, gross_amount, signature_key, transaction_status]
+              properties:
+                order_id: { type: string }
+                status_code: { type: string }
+                gross_amount: { type: string }
+                signature_key: { type: string }
+                transaction_status:
+                  type: string
+                  enum: [capture, settlement, pending, deny, cancel, expire, failure]
+                fraud_status: { type: string, enum: [accept, challenge, deny] }
+                payment_type: { type: string }
+      responses:
+        '200': { description: Notifikasi diterima dan diproses }
+        '400': { description: Field wajib tidak lengkap }
+        '403': { description: Tanda tangan tidak sah }
+        '404': { description: Pesanan tidak ditemukan }
+        '500': { $ref: '#/components/responses/GalatServer' }
