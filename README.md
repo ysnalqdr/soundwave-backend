@@ -1,43 +1,96 @@
 # SoundWave Backend
 
-Backend Express yang memegang semua keputusan uang di aplikasi SoundWave: memotong stok, membuat tagihan Midtrans, menerima webhook pembayaran, menerbitkan tiket bertanda tangan, dan menerima hasil pindai gerbang.
+[![Backend CI](https://github.com/ysnalqdr/soundwave-backend/actions/workflows/ci.yml/badge.svg)](https://github.com/ysnalqdr/soundwave-backend/actions/workflows/ci.yml)
+[![Node](https://img.shields.io/badge/node-%3E%3D18-339933?logo=node.js&logoColor=white)](https://nodejs.org)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![API](https://img.shields.io/badge/API-OpenAPI%203.0-6BA539?logo=swagger&logoColor=white)](openapi.yaml)
 
-Aplikasi Flutter membaca Firestore langsung untuk tampilan. Semua yang menyangkut harga, stok, dan status pesanan lewat sini. Server key Midtrans dan service account Firebase hanya ada di proses ini, tidak pernah di APK.
+Backend Express untuk aplikasi tiket konser SoundWave. Layanan ini memegang
+seluruh keputusan yang menyangkut uang — pemotongan stok, penerbitan tagihan
+Midtrans, verifikasi webhook, penerbitan tiket bertanda tangan, dan penerimaan
+hasil pindai gerbang.
 
-Cloud Functions tidak dipakai karena project berjalan di Firebase Spark. Backend kecil di laptop ditambah Cloudflare Quick Tunnel memberi hasil yang sama dengan biaya Rp 0.
+Aplikasi Flutter membaca Firestore langsung untuk tampilan, tetapi tidak pernah
+menulis apa pun yang menyangkut harga atau stok. Server key Midtrans dan
+service account Firebase hanya ada di proses ini, tidak pernah di APK.
 
-Aplikasi kliennya ada di [ysnalqdr/SoundWave](https://github.com/ysnalqdr/SoundWave).
+| | |
+|---|---|
+| **Rute** | 25 (3 publik, 13 pengguna, 9 admin) |
+| **Bahasa** | JavaScript (CommonJS), Node ≥ 18 |
+| **Dependensi runtime** | 5 — `express`, `cors`, `dotenv`, `firebase-admin`, `midtrans-client` |
+| **Basis data** | Cloud Firestore |
+| **Pembayaran** | Midtrans Sandbox |
+| **Uji** | 74 kasus mandiri + 5 uji E2E (butuh kredensial) |
+| **Kontrak API** | [`openapi.yaml`](openapi.yaml) — 25 operasi |
+| **Keputusan teknis** | [`docs/adr/`](docs/adr/) — 5 ADR |
+
+Aplikasi klien: [ysnalqdr/SoundWave](https://github.com/ysnalqdr/SoundWave)
+
+---
 
 ## English Summary
 
-Express backend for the SoundWave concert ticketing app. It owns stock deduction, Midtrans charges, webhook verification, ticket signing, and gate scan sync. The Flutter client reads Firestore directly for display but never writes anything money related. Runs on a laptop behind a Cloudflare Quick Tunnel, so the whole stack costs nothing.
+Express backend for the SoundWave concert ticketing app. It owns every
+money-related decision: atomic stock deduction, Midtrans charge creation,
+webhook signature verification, Ed25519 ticket signing, and gate scan sync.
 
-23 routes, 20 pricing unit tests, and a static security audit. Every user route requires a Firebase ID token; every `/admin/*` route additionally requires an `admin` or `super_admin` role read from `users/{uid}`.
+The Flutter client reads Firestore directly for display but never writes
+anything that affects price or stock. All pricing is recomputed server-side;
+all stock mutations happen inside Firestore transactions; all payment
+notifications are verified with an HMAC-style SHA-512 signature compared in
+constant time.
+
+25 routes, 74 dependency-free test cases, 5 architecture decision records, and
+an OpenAPI 3.0 contract. No Docker required — runs on a laptop behind a
+Cloudflare Quick Tunnel, or on any Node host that sets `PORT`.
 
 ---
 
 ## Daftar Isi
 
-- [Peran di Sistem](#peran-di-sistem)
-- [Prasyarat](#prasyarat)
-- [Cara Memakai: Dari Nol Sampai Jalan](#cara-memakai-dari-nol-sampai-jalan)
-- [Menyiapkan Midtrans Sandbox](#menyiapkan-midtrans-sandbox)
-- [Menyiapkan Kunci Tanda Tangan Tiket](#menyiapkan-kunci-tanda-tangan-tiket)
-- [Menjalankan Server](#menjalankan-server)
-- [Menghubungkan Aplikasi Flutter](#menghubungkan-aplikasi-flutter)
-- [Mencoba Endpoint dengan curl](#mencoba-endpoint-dengan-curl)
-- [Daftar Endpoint](#daftar-endpoint)
-- [Perintah npm](#perintah-npm)
-- [Modul](#modul)
+- [Ikhtisar Arsitektur](#ikhtisar-arsitektur)
+- [Keputusan Teknis](#keputusan-teknis)
+- [Kontrak API](#kontrak-api)
+- [Memulai](#memulai)
+- [Hasil Uji Beban](#hasil-uji-beban)
 - [Pengujian](#pengujian)
-- [Pemecahan Masalah](#pemecahan-masalah)
+- [Struktur Repositori](#struktur-repositori)
 - [Keamanan](#keamanan)
 - [Batasan yang Diketahui](#batasan-yang-diketahui)
 - [Lisensi](#lisensi)
 
 ---
 
-## Peran di Sistem
+## Ikhtisar Arsitektur
+
+```
+┌──────────────────┐        ┌─────────────────────────┐
+│  APK Flutter     │        │  Midtrans Sandbox       │
+│  (Riverpod)      │        │  (tagihan + webhook)    │
+└────────┬─────────┘        └───────────┬─────────────┘
+         │  ID token (Bearer)           │  SHA-512 signature
+         ▼                              ▼
+┌────────────────────────────────────────────────────────┐
+│              Backend Express (proses ini)              │
+│                                                        │
+│  middleware   : cors · json(100kb) · header keamanan   │
+│                 pembatas laju per UID                  │
+│  rute         : 11 modul di routes/                    │
+│  konteks      : lib/konteks.js                         │
+│                 db · logger · kunci Ed25519 · limiter  │
+└───────────────────────────┬────────────────────────────┘
+                            │  Firebase Admin SDK
+                            ▼
+                ┌───────────────────────────┐
+                │   Cloud Firestore         │
+                │   orders · tickets        │
+                │   refunds · promo_codes   │
+                │   notifications · users   │
+                └───────────────────────────┘
+```
+
+### Pembagian tanggung jawab
 
 | Bagian | Tanggung jawab |
 |---|---|
@@ -46,394 +99,307 @@ Express backend for the SoundWave concert ticketing app. It owns stock deduction
 | Firestore | Sumber kebenaran stok, harga, dan status pesanan |
 | Midtrans Sandbox | Membuat tagihan dan mengirim notifikasi pembayaran |
 
-Backend ini **tidak** menyimpan data sendiri. Semua keadaan ada di Firestore; server hanya memutuskan boleh atau tidaknya sebuah perubahan.
+Backend **tidak** menyimpan keadaan sendiri. Semua keadaan ada di Firestore;
+server hanya memutuskan boleh atau tidaknya sebuah perubahan.
 
----
+### Siklus hidup satu pembelian
 
-## Prasyarat
-
-| Kebutuhan | Keterangan |
-|---|---|
-| Node.js | 18 atau lebih baru (`package.json` menetapkan `>=18`) |
-| npm | Ikut terpasang bersama Node.js |
-| Akun Midtrans Sandbox | Untuk server key dan client key |
-| Service account Firebase | JSON dari project Firebase yang sama dengan aplikasi |
-| `cloudflared.exe` | Hanya untuk mode tunnel. Unduh dari [Cloudflare](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/), taruh di folder ini |
-
-Cek versi Node sebelum mulai:
-
-```bash
-node --version     # harus v18 atau lebih
+```
+1. Klien  → POST /checkout-atomic      { orderId, ticketId, jumlahTiket }
+2. Server → runTransaction: cek revisi, potong stok, tulis pesanan RESERVED
+3. Klien  → POST /create-va            → nomor VA dari Midtrans
+4. Pengguna membayar
+5. Midtrans → POST /midtrans-webhook   (SHA-512, gross_amount dicocokkan)
+6. Server → tiket AKTIF + tanda tangan Ed25519, notifikasi + push FCM
+7. Pengguna tiba → petugas memindai QR (daring atau luring)
+8. Klien  → POST /sync-offline-scans   (idempoten per scanId) → TERPAKAI
+9. Tidak dibayar dalam 5 menit → penyapu melepas stok
 ```
 
 ---
 
-## Cara Memakai: Dari Nol Sampai Jalan
+## Keputusan Teknis
 
-Bagian ini urut dari repo yang baru di-clone sampai server menjawab permintaan. Ikuti berurutan.
+Lima keputusan yang membentuk perilaku sistem. Masing-masing punya dokumen
+tersendiri di [`docs/adr/`](docs/adr/) berisi konteks, opsi yang ditolak, dan
+konsekuensinya.
 
-### Langkah 1 — Ambil kode dan pasang dependency
+| # | Keputusan | Alasan singkat |
+|---|---|---|
+| [0001](docs/adr/0001-transaksi-stok-checkout.md) | `runTransaction` untuk potong stok | Menutup race dua pembeli pada tiket terakhir; stok tidak pernah negatif |
+| [0002](docs/adr/0002-pembatas-laju-per-uid.md) | Pembatas laju per UID, bukan per IP | `X-Forwarded-For` dapat dipalsukan di belakang tunnel |
+| [0003](docs/adr/0003-harga-dihitung-ulang-di-server.md) | Harga dihitung ulang di server | APK dapat dimodifikasi; nominal klien tidak dipercaya |
+| [0004](docs/adr/0004-ed25519-tiket-offline.md) | Tanda tangan Ed25519 untuk tiket | Petugas tidak memegang rahasia; verifikasi tetap jalan tanpa jaringan |
+| [0005](docs/adr/0005-idempotensi-scan-dan-order.md) | Idempotensi per `scanId` dan `orderId` | Pengiriman ulang webhook dan sinkronisasi tidak memproses dua kali |
+
+### Ringkasan jaminan
+
+| Skenario | Perilaku |
+|---|---|
+| Dua pengguna membeli tiket terakhir bersamaan | Satu 200, satu 409. Stok tidak pernah negatif |
+| Klien mengirim `totalHarga` palsu | Diabaikan; nominal dihitung ulang dari `tickets`, selisih dicatat `[SECURITY]` |
+| Webhook palsu atau nominal salah | 403. Tanda tangan SHA-512 dibandingkan `timingSafeEqual`, lalu `gross_amount` dicocokkan |
+| Webhook yang sama datang dua kali | Idempoten — status tidak berubah, stok tidak dipotong dua kali |
+| Approve refund dua kali | Yang kedua 409; stok tidak dipulihkan dua kali |
+| Petugas memindai tiket yang sama dua kali saat offline | Ledger lokal menolak; saat sinkron dihitung `duplicateCount` |
+| Pengguna biasa memanggil rute admin | 403 — peran dibaca dari `users/{uid}`, bukan dari token |
+| Pengguna biasa memanggil `/settle-dev` | 403 kecuali `ALLOW_DEV_SETTLE=true` |
+
+---
+
+## Kontrak API
+
+Kontrak lengkap ada di [`openapi.yaml`](openapi.yaml) — 25 operasi, 6 skema,
+6 respons bersama. Dapat diimpor ke Postman, Swagger UI, atau generator klien.
+
+```bash
+# Buka di Swagger Editor
+# https://editor.swagger.io  →  File → Import file  →  openapi.yaml
+```
+
+### Kelompok rute
+
+| Kelompok | Jumlah | Rute |
+|---|---|---|
+| Publik | 2 | `GET /`, `GET /public-keys` |
+| Transaksi | 2 | `POST /create-transaction`, `POST /checkout-atomic` |
+| Pembayaran | 4 | `POST /create-va`, `/create-gopay`, `/create-qris`, `/poll-payment` |
+| Pesanan | 3 | `GET /check-status/:orderId`, `POST /settle-dev`, `POST /sweep-expired` |
+| Tiket | 1 | `POST /sync-offline-scans` |
+| Akun & promo | 2 | `POST /notify-event`, `POST /validate-promo` |
+| Promo (admin) | 3 | `POST /admin/promo`, `GET /admin/promos`, `DELETE /admin/promo/:id` |
+| Refund | 6 | `POST /request-refund`, `GET /admin/refunds`, approve/reject, +2 alias lama (`/approve-refund`, `/reject-refund`) |
+| Invoice | 1 | `GET /invoice/:orderId` |
+| Webhook | 1 | `POST /midtrans-webhook` |
+
+### Autentikasi
+
+Setiap rute pengguna membutuhkan Firebase ID token:
+
+```
+Authorization: Bearer <Firebase ID token>
+```
+
+Rute `/admin/*` membutuhkan hal yang sama ditambah peran `admin` atau
+`super_admin` pada dokumen `users/{uid}`. Peran dibaca dari Firestore, bukan
+dari klaim token, sehingga pencabutan peran berlaku seketika.
+
+Pengecualian: `GET /`, `GET /public-keys`, dan `POST /midtrans-webhook`.
+Webhook tidak memakai token melainkan tanda tangan SHA-512.
+
+### Pembatas laju
+
+Dikunci per UID, dipasang **setelah** autentikasi.
+
+| Kelompok | Kuota |
+|---|---|
+| Pembuatan transaksi | 30/menit |
+| Rute admin | 60/menit |
+| `/sweep-expired` | 10/menit |
+| Webhook (per IP) | 120/menit |
+
+### Konvensi galat
+
+Semua galat berbentuk `{ "success": false, "message": "..." }`.
+
+| Kode | Arti |
+|---|---|
+| 400 | Permintaan tidak sah |
+| 401 | Token tidak ada atau tidak sah |
+| 403 | Bukan milik, bukan admin, atau fitur dimatikan |
+| 404 | Sumber daya tidak ditemukan |
+| 409 | Konflik — stok habis, sudah diproses, revisi berubah |
+| 422 | Harga tidak valid di database |
+| 429 | Kuota habis |
+| 500 | Galat server |
+| 502 | Payment gateway gagal |
+
+---
+
+## Memulai
+
+Ringkasnya:
 
 ```bash
 git clone https://github.com/ysnalqdr/soundwave-backend.git
 cd soundwave-backend
 npm install
-```
-
-`npm install` mengunduh `express`, `firebase-admin`, `midtrans-client`, `dotenv`, dan `cors`.
-
-### Langkah 2 — Buat berkas `.env`
-
-```bash
-copy .env.example .env      # Windows
-cp .env.example .env        # macOS / Linux
-```
-
-Berkas `.env` sudah masuk `.gitignore`, jadi isinya tidak akan ikut ter-commit. Isi nilainya mengikuti tabel di bawah.
-
-### Langkah 3 — Unduh service account Firebase
-
-1. Buka [Firebase Console](https://console.firebase.google.com), pilih project aplikasi SoundWave.
-2. Klik ikon gerigi → **Project settings** → tab **Service accounts**.
-3. Klik **Generate new private key**, lalu **Generate key**.
-4. Simpan berkas JSON hasil unduhan ke folder ini dengan nama `serviceAccountKey.json`.
-5. Pastikan `.env` berisi:
-
-```
-FIREBASE_SERVICE_ACCOUNT=./serviceAccountKey.json
-```
-
-> Berkas ini memberi akses penuh ke Firestore dan Auth. Jangan pernah di-commit, jangan dikirim lewat chat, dan jangan ditaruh di folder yang tersinkron ke cloud publik.
-
-### Langkah 4 — Isi kunci Midtrans
-
-Ambil dari [dashboard Sandbox](https://dashboard.sandbox.midtrans.com/settings/config_info):
-
-```
-MIDTRANS_SERVER_KEY=SB-Mid-server-xxxxxxxx
-MIDTRANS_CLIENT_KEY=SB-Mid-client-xxxxxxxx
-MIDTRANS_IS_PRODUCTION=false
-```
-
-Nilai `MIDTRANS_IS_PRODUCTION` harus **persis** `false` untuk Sandbox. Kode memeriksa string `'true'`, jadi nilai lain dianggap Sandbox.
-
-### Langkah 5 — Buat kunci tanda tangan tiket
-
-```bash
-node buat_kunci_qr.js
-```
-
-Skrip ini mencetak pasangan kunci Ed25519. Salin dua baris yang diminta ke `.env`:
-
-```
-ED25519_KEY_ID=v3
-ED25519_PRIVATE_KEY_HEX=<96 karakter hex>
-```
-
-Simpan juga **kunci publik** yang dicetak, karena harus ditempel ke aplikasi Flutter (lihat [Menyiapkan Kunci Tanda Tangan Tiket](#menyiapkan-kunci-tanda-tangan-tiket)).
-
-### Langkah 6 — Nyalakan server
-
-```bash
+cp .env.example .env      # isi MIDTRANS_* dan ED25519_PRIVATE_KEY_HEX
+node buat_kunci_qr.js     # buat pasangan kunci tanda tangan tiket
 npm start
 ```
 
-Kalau berhasil, konsol menampilkan banner berisi port, mode Midtrans (`SANDBOX`), project Firebase, versi Node, PID, dan daftar rute. Uji dari terminal lain:
+Panduan lengkap langkah demi langkah — termasuk cara mendapatkan server key
+Midtrans, service account Firebase, mengatur webhook, dan menghubungkan
+aplikasi Flutter — ada di **[`docs/SETUP.md`](docs/SETUP.md)**.
 
-```bash
-curl http://localhost:3000
-```
+### Variabel lingkungan
 
-Jawaban yang benar:
-
-```json
-{ "status": "ok", "service": "SoundWave Backend", "midtrans": "sandbox", "timestamp": "..." }
-```
-
-### Langkah 7 — Buka akses dari HP (opsional)
-
-Supaya HP bisa menghubungi backend, alamat `localhost` tidak cukup. Jalankan:
-
-```bash
-npm run tunnel
-```
-
-Skrip ini memeriksa port 3000 lebih dulu, menyalakan server kalau belum jalan, lalu menjalankan `cloudflared.exe`. Setelah alamat `https://xxx.trycloudflare.com` muncul, alamat itu otomatis ditulis ke dua dokumen Firestore:
-
-| Dokumen | Peran |
-|---|---|
-| `app_config/backend` | Lokasi utama yang dibaca aplikasi sejak Okt 2026 |
-| `events/_backend_config` | Cadangan, supaya aplikasi versi lama tetap jalan |
-
-Aplikasi membaca alamat itu saat dibuka, jadi tidak perlu build ulang APK ketika tunnel berganti alamat.
-
-> **Penting:** alamat Quick Tunnel **berubah setiap kali** `npm run tunnel` dijalankan ulang. Karena itu penulisan ke Firestore dilakukan otomatis oleh skrip, bukan manual.
-
-### Langkah 8 — Siapkan akun admin
-
-Rute `/admin/*` menolak akun biasa. Untuk membuat akun pertama berperan admin, buka Firestore Console → koleksi `users` → dokumen dengan `id` sama dengan UID akun → ubah field `role` menjadi `admin` atau `super_admin`. Setelah itu akun tersebut bisa mempromosikan akun lain lewat panel admin di aplikasi.
-
----
-
-## Menyiapkan Midtrans Sandbox
-
-### Mendaftar
-
-1. Buat akun di [dashboard.sandbox.midtrans.com](https://dashboard.sandbox.midtrans.com).
-2. Setelah masuk, buka **Settings → Access Keys** untuk melihat `Server Key` dan `Client Key`.
-3. Keduanya berakhiran `-server-` dan `-client-` untuk Sandbox.
-
-### Mengatur webhook
-
-Webhook adalah cara Midtrans memberi tahu backend bahwa pembayaran selesai. Alamatnya harus bisa diakses publik, jadi tunnel diperlukan saat pengujian lokal.
-
-1. Jalankan `npm run tunnel` dan catat alamat `https://xxx.trycloudflare.com`.
-2. Buka **Settings → Configuration**.
-3. Isi **Payment Notification URL** dengan:
-
-```
-https://xxx.trycloudflare.com/midtrans-webhook
-```
-
-4. Simpan.
-
-Kalau alamat tunnel berganti, **webhook harus diperbarui manual** di dashboard Midtrans. Ini batasan nyata dari Quick Tunnel, bukan bug.
-
-### Melunasi pesanan tanpa uang
-
-Di Sandbox, transaksi bisa disimulasikan:
-
-1. Buka [dashboard.sandbox.midtrans.com](https://dashboard.sandbox.midtrans.com) → **Transactions**.
-2. Cari transaksi dengan `order_id` yang sesuai.
-3. Klik **Simulate Payment** dan pilih status yang diinginkan.
-
-Backend akan menerima webhook dan mengubah pesanan menjadi `AKTIF`, lalu menerbitkan tiket bertanda tangan.
-
-### Catatan QRIS
-
-Jangan mengisi `qris.acquirer` pada permintaan. Sandbox menolak nilai `gpn` dengan HTTP 500. Biarkan kosong.
-
----
-
-## Menyiapkan Kunci Tanda Tangan Tiket
-
-Tiket diverifikasi **offline** di HP, tanpa bertanya ke server. Karena itu kunci publik harus ikut ditanam di aplikasi.
-
-### Membuat pasangan kunci
-
-```bash
-node buat_kunci_qr.js
-```
-
-Keluaran skrip:
-
-```
-Pasangan kunci Ed25519 baru
-──────────────────────────────────────────────────────────────
-kunci publik  : <64 karakter hex>
-sidik jari    : <hash>
-
-Simpan baris berikut di .env backend (jangan di-commit):
-  ED25519_KEY_ID=v3
-  ED25519_PRIVATE_KEY_HEX=<96 karakter hex>
-```
-
-### Menempelkan kunci publik ke aplikasi
-
-1. Buka repo aplikasi Flutter.
-2. Cari `OfflineTicketService.publicKeyRing` di `lib/services/offline_ticket_service.dart`.
-3. Tambahkan entri dengan `keyId` yang sama seperti `ED25519_KEY_ID` dan kunci publik yang baru dicetak.
-
-Kalau `keyId` di backend dan di aplikasi berbeda, semua tiket akan ditolak scanner dengan status `INVALID`, walaupun tiketnya asli.
-
-### Merotasi kunci
-
-1. Jalankan `node buat_kunci_qr.js` lagi untuk pasangan baru, misalnya dengan `ED25519_KEY_ID=v4`.
-2. Tambahkan kunci publik baru ke `publicKeyRing` di aplikasi dan rilis APK.
-3. Baru setelah APK beredar, ganti `ED25519_KEY_ID` dan `ED25519_PRIVATE_KEY_HEX` di `.env` backend.
-
-`publicKeyRing` sengaja berupa peta `keyId → publicKey` supaya tiket lama tetap bisa diverifikasi setelah kunci berganti.
-
----
-
-## Menjalankan Server
-
-### Mode yang tersedia
-
-```bash
-npm start          # server saja
-npm run dev        # server dengan watch, restart otomatis saat berkas berubah
-npm run tunnel     # server + Cloudflare Quick Tunnel
-```
-
-### Di Windows, tanpa terminal
-
-Klik dua kali **`START_SOUNDWAVE.bat`**. Berkas ini menjalankan `node start_tunnel.js` dan menahan jendela tetap terbuka kalau terjadi galat.
-
-### Port
-
-Default `3000`, bisa diubah lewat `PORT` di `.env`. Server mendengarkan di `0.0.0.0`, jadi bisa diakses dari perangkat lain di jaringan lokal selain lewat tunnel.
-
-### Menghentikan server
-
-Tekan `Ctrl+C`. Server menangani `SIGINT` dan `SIGTERM`, menutup koneksi, lalu keluar.
-
-Kalau port 3000 masih tertahan proses lama:
-
-```bash
-netstat -ano | findstr :3000      # Windows, catat PID di kolom terakhir
-taskkill /PID <pid> /F
-```
-
-`npm run tunnel` sudah mencoba menangani ini sendiri: ia memeriksa port lebih dulu, dan hanya mematikan proses yang benar-benar `node` yang mendengarkan di port 3000. Proses lain tidak disentuh.
-
----
-
-## Menghubungkan Aplikasi Flutter
-
-Aplikasi **tidak** menyimpan alamat backend di dalam kode. Alamat dibaca dari Firestore saat aplikasi dibuka, dengan urutan:
-
-1. `app_config/backend` → field `url`
-2. `events/_backend_config` → field `url` (cadangan untuk kompatibilitas)
-3. Kalau keduanya kosong atau Firestore tidak terjangkau, aplikasi menampilkan pesan server belum siap
-
-`npm run tunnel` menulis ke kedua dokumen itu secara otomatis, jadi alur normalnya tidak perlu campur tangan manual.
-
-### Kalau ingin mengisi manual
-
-Buka Firestore Console, buat dokumen `app_config/backend`, lalu isi satu field:
-
-| Field | Tipe | Isi |
+| Nama | Wajib | Keterangan |
 |---|---|---|
-| `url` | string | `https://xxx.trycloudflare.com` (tanpa garis miring di akhir) |
+| `MIDTRANS_SERVER_KEY` | ya | Server key Midtrans Sandbox |
+| `MIDTRANS_CLIENT_KEY` | ya | Client key Midtrans |
+| `MIDTRANS_IS_PRODUCTION` | tidak | `true` untuk produksi; default sandbox |
+| `ED25519_PRIVATE_KEY_HEX` | ya | Kunci privat tanda tangan QR tiket (hex) |
+| `ED25519_KEY_ID` | tidak | Penanda versi kunci; default `v1` |
+| `FIREBASE_SERVICE_ACCOUNT` | salah satu | Path berkas service account |
+| `FIREBASE_SERVICE_ACCOUNT_JSON` | salah satu | Isi JSON service account (untuk hosting) |
+| `PORT` | tidak | Default `3000` |
+| `RESERVATION_HOLD_MINUTES` | tidak | Default `5` |
+| `ALLOW_DEV_SETTLE` | tidak | `true` mengaktifkan `/settle-dev`; **mati secara default** |
 
-### Yang harus selaras antara backend dan aplikasi
-
-| Nilai | Di backend | Di aplikasi |
-|---|---|---|
-| Jendela reservasi | `RESERVATION_HOLD_MINUTES` (default `5`) | `AppConstants.reservationHoldMinutes` |
-| Kunci tanda tangan | `ED25519_KEY_ID` + `ED25519_PRIVATE_KEY_HEX` | `OfflineTicketService.publicKeyRing` |
-| Client key Midtrans | `MIDTRANS_CLIENT_KEY` | `MIDTRANS_CLIENT_KEY` di `.env` aplikasi |
-
-Kalau jendela reservasi berbeda, aplikasi menghitung hitung mundur dengan angka yang tidak sama dengan yang dipakai server saat menyapu pesanan kedaluwarsa.
-
----
-
-## Mencoba Endpoint dengan curl
-
-Semua rute selain `GET /` dan `/midtrans-webhook` memerlukan ID token Firebase. Contoh lengkap untuk rute yang dijaga:
-
-```bash
-# 1. Ambil ID token (butuh FIREBASE_WEB_API_KEY di .env)
-node -e "require('./token_uji').ambilToken('<UID>').then(t=>console.log(t))"
-
-# 2. Pakai token itu
-curl http://localhost:3000/check-status/<orderId> \
-  -H "Authorization: Bearer <ID_TOKEN>"
-```
-
-Contoh rute yang tidak butuh token:
-
-```bash
-# Health check
-curl http://localhost:3000
-
-# Cek promo (butuh token)
-curl -X POST http://localhost:3000/validate-promo \
-  -H "Authorization: Bearer <ID_TOKEN>" \
-  -H "Content-Type: application/json" \
-  -d '{"kode":"EARLYBIRD50","idKonser":"<idKonser>","subtotal":500000}'
-```
-
-Bentuk body beberapa rute penting:
-
-| Rute | Body wajib |
-|---|---|
-| `POST /checkout-atomic` | `orderId`, `ticketId`, `jumlahTiket` |
-| `POST /validate-promo` | `kode`, `idKonser`, `subtotal` |
-| `GET /check-status/:orderId` | — (orderId di URL) |
-| `POST /settle-dev` | `orderId` |
-
----
-
-## Daftar Endpoint
-
-Ada **23 rute**. Kolom "Penjaga" menunjukkan siapa yang boleh memanggil.
-
-| Kelompok | Rute | Penjaga | Fungsi |
-|---|---|---|---|
-| Dasar | `GET /` | publik | Daftar rute dan status server |
-| Checkout | `POST /checkout-atomic` | pengguna | Potong stok dan tulis pesanan `RESERVED` dalam satu transaksi |
-| | `POST /validate-promo` | pengguna | Periksa kode promo dan hitung potongan di server |
-| | `GET /check-status/:orderId` | pengguna | Status pesanan untuk layar pembayaran |
-| | `GET /invoice/:orderId` | pengguna | Halaman invoice yang bisa dibuka di browser |
-| Pembayaran | `POST /create-transaction` | pengguna | Transaksi Midtrans Snap |
-| | `POST /create-va` | pengguna | Virtual account |
-| | `POST /create-qris` | pengguna | QRIS |
-| | `POST /create-gopay` | pengguna | GoPay |
-| | `POST /midtrans-webhook` | signature SHA512 | Notifikasi pembayaran dari Midtrans |
-| | `POST /poll-payment` | pengguna | Tanya status langsung ke Midtrans bila webhook terlambat |
-| | `POST /sweep-expired` | pengguna | Lepas stok pesanan yang lewat 5 menit |
-| | `POST /settle-dev` | pengguna | Tandai lunas di lingkungan pengembangan (ditolak `403` bila production) |
-| Refund | `POST /request-refund` | pengguna | Pengajuan refund dari pengguna |
-| | `POST /approve-refund` | admin | Setujui refund (alias kompatibilitas aplikasi lama) |
-| | `POST /reject-refund` | admin | Tolak refund (alias kompatibilitas aplikasi lama) |
-| | `GET /admin/refunds` | admin | Daftar pengajuan untuk admin |
-| | `POST /admin/refund/approve` | admin | Persetujuan dari panel admin |
-| | `POST /admin/refund/reject` | admin | Penolakan dari panel admin |
-| Promo | `GET /admin/promos` | admin | Daftar kode promo |
-| | `POST /admin/promo` | admin | Tambah atau ubah kode promo |
-| | `DELETE /admin/promo/:id` | admin | Hapus kode promo |
-| Gerbang | `POST /sync-offline-scans` | pengguna | Unggah hasil pindai offline saat perangkat kembali online |
-
-**Penjaga yang dipakai:**
-
-| Penjaga | Arti |
-|---|---|
-| `publik` | Tanpa token |
-| `pengguna` | Header `Authorization: Bearer <ID token Firebase>` yang sah |
-| `admin` | Token sah **dan** `role` di `users/{uid}` bernilai `admin` atau `super_admin` |
-| `signature SHA512` | Bukan token, melainkan tanda tangan notifikasi Midtrans |
-
-Identitas pemanggil selalu diambil dari token, **bukan** dari `userId` di body. Pesanan hanya bisa dilihat, dilunasi, atau direfund oleh pemiliknya.
-
-### Kode status yang sering muncul
-
-| Kode | Arti | Muncul di |
-|---|---|---|
-| `200` | Berhasil | semua rute |
-| `400` | Field wajib tidak lengkap | rute dengan body |
-| `401` | Token tidak ada, tidak sah, atau kedaluwarsa | rute `pengguna` dan `admin` |
-| `403` | Token sah tapi peran bukan admin; atau signature webhook salah; atau `settle-dev` dipanggil di production | `admin`, `/midtrans-webhook`, `/settle-dev` |
-| `404` | Pesanan atau rute tidak ditemukan | `check-status`, `invoice`, rute tak dikenal |
-| `409` | Balapan stok: `revisionCounter` sudah berubah | `/checkout-atomic` |
-| `429` | Kena pembatas laju | rute admin, transaksi, webhook |
-| `500` | Galat tak terduga di server | semua rute |
-
----
-
-## Perintah npm
+### Perintah npm
 
 | Perintah | Yang dijalankan | Kapan dipakai |
 |---|---|---|
-| `npm start` | `node server.js` | Menjalankan server untuk dipakai |
-| `npm run dev` | `node --watch server.js` | Saat mengembangkan, server restart otomatis |
+| `npm start` | `node server.js` | Menjalankan server |
+| `npm run dev` | `node --watch server.js` | Pengembangan, restart otomatis |
 | `npm run tunnel` | `node start_tunnel.js` | Saat HP perlu menghubungi backend |
+| `npm test` | 3 uji mandiri | Sebelum commit; juga dipakai CI |
+| `npm run check` | `node --check` | Cek sintaks cepat |
 
 Tidak ada build step. Berkas `.js` dijalankan apa adanya.
 
 ---
 
-## Modul
+## Hasil Uji Beban
+
+Diukur dengan `node uji_beban.js --total 5000 --konkuren 200` pada Node 26,
+satu proses, di laptop yang sama dengan server berjalan.
+
+| Rute | Throughput | p50 | p95 | p99 | 5xx |
+|---|---|---|---|---|---|
+| `GET /` | 1.050 req/s | 144 ms | 567 ms | 677 ms | 0 |
+| `GET /public-keys` | 956 req/s | 191 ms | 334 ms | 382 ms | 0 |
+| `POST /checkout-atomic` (tanpa token) | 1.041 req/s | 189 ms | 258 ms | 311 ms | 0 |
+
+**Kesimpulan:** 15.000 permintaan dengan 200 koneksi bersamaan tidak
+menghasilkan satu pun respons 5xx maupun galat jaringan. Proses tetap
+merespons setelah beban selesai.
+
+**Batas pengukuran ini, apa adanya:** yang terukur adalah lapisan middleware
+dan penolakan 401 — **bukan** throughput Firestore. Rute yang menyentuh basis
+data membutuhkan Firebase ID token asli, dan `FIREBASE_WEB_API_KEY` tidak
+tersedia di lingkungan pengujian. Angka di atas menjawab "apakah prosesnya
+crash", bukan "berapa transaksi per detik yang dapat dilayani basis data".
+
+Uji beban tanpa dependensi:
+
+```bash
+node uji_beban.js                              # 5.000 permintaan, 200 bersamaan
+node uji_beban.js --total 1000 --konkuren 50   # lebih ringan
+```
+
+---
+
+## Pengujian
+
+```bash
+npm test        # tiga uji mandiri sekaligus — tanpa Firebase, tanpa jaringan
+npm run check   # node --check semua berkas
+```
+
+Ketiganya berjalan di CI (`.github/workflows/ci.yml`) pada setiap push.
+
+### Uji mandiri
+
+| Berkas | Kasus | Isi |
+|---|---|---|
+| `test_perhitungan_harga.js` | 20 | Rumus harga: subtotal, diskon persen/nominal, pajak, biaya layanan, pembulatan, normalisasi kosakata lama |
+| `uji_validasi_pesanan.js` | 18 | Kepemilikan pesanan, batas jumlah tiket, hitung ulang harga (Firestore tiruan) |
+| `uji_penjaga_keamanan.js` | 36 | Penjaga regresi — membaca seluruh sumber sebagai teks dan memastikan setiap perbaikan keamanan masih ada |
+
+### Uji E2E (butuh kredensial)
+
+```bash
+node test_sweep_reservasi.js    # stok dilepas setelah 5 menit
+node test_sweep_otomatis.js     # penyapu berjalan sendiri, bukan hanya endpoint
+node test_settle_stok.js        # potong dan lepas stok tidak pernah dobel
+node test_refund_flow.js        # pengajuan sampai keputusan admin
+node test_notifikasi.js         # inbox Firestore
+node test_push.js               # push FCM — 10 kasus, jalan tanpa kunci
+```
+
+Lima dari enam membutuhkan `FIREBASE_WEB_API_KEY` di `.env` karena rutenya
+dijaga token. `test_push.js` memanggil modul `notifikasi.js` langsung sehingga
+tidak butuh kunci. `test_refund_flow.js` juga butuh minimal satu pengguna
+ber-peran `admin`. Tanpa keduanya, skrip berhenti dengan pesan `LEWATI`,
+bukan gagal.
+
+### Audit keamanan
+
+```bash
+node uji_keamanan.js                              # audit statis
+node uji_keamanan.js --live http://localhost:3000 # tembak payload ke backend
+```
+
+Memeriksa kredensial tertanam, rute tanpa penjaga, pola injeksi, batas ukuran
+body, dan verifikasi tanda tangan webhook.
+
+Hasil terakhir: **10 aman, 1 perlu dilihat, 0 harus diperbaiki** (statis) dan
+**20 aman, 1 perlu dilihat, 0 harus diperbaiki** (live). Satu peringatan yang
+tersisa adalah CORS terbuka untuk semua origin — wajar untuk API publik tanpa
+cookie, dicatat di [Batasan](#batasan-yang-diketahui).
+
+---
+
+## Struktur Repositori
+
+```
+soundwave-backend/
+├── server.js                Titik masuk: init, middleware, mount router
+├── lib/
+│   └── konteks.js           db · logger · kunci Ed25519 · pembatas laju
+├── routes/                  11 modul rute, satu berkas per kelompok
+│   ├── publik.js            GET /, GET /public-keys
+│   ├── transaksi.js         POST /create-transaction, /checkout-atomic
+│   ├── pembayaran.js        VA, GoPay, QRIS, poll-payment
+│   ├── webhook.js           POST /midtrans-webhook
+│   ├── pesanan.js           check-status, settle-dev
+│   ├── tiket.js             sync-offline-scans
+│   ├── akun.js              notify-event, validate-promo
+│   ├── promo.js             admin/promo*
+│   ├── refund.js            request-refund, admin/refunds, approve/reject
+│   ├── invoice.js           invoice/:orderId
+│   └── penyapu.js           sapuReservasiKedaluwarsa, sweep-expired
+├── perhitungan_harga.js     Satu sumber rumus harga (dipakai klien & server)
+├── validasi_pesanan.js      Kepemilikan, batas tiket, hitung ulang harga
+├── auth_admin.js            Penjaga rute: verifikasi token, cek peran
+├── keamanan_http.js         Header keamanan dan pembatas laju per UID
+├── notifikasi.js            Inbox Firestore + push FCM
+├── logger.js                Tampilan konsol, tanpa dependensi
+├── openapi.yaml             Kontrak API 25 operasi
+├── CHANGELOG.md             Riwayat rilis
+├── docs/
+│   ├── SETUP.md             Panduan pemasangan lengkap
+│   └── adr/                 5 Architecture Decision Record
+├── .github/workflows/ci.yml CI: cek sintaks + 74 kasus uji
+└── uji_*.js, test_*.js      Uji mandiri dan uji E2E
+```
+
+### Modul
 
 | Berkas | Isi |
 |---|---|
-| `server.js` | Rute, transaksi stok, verifikasi webhook, tanda tangan tiket Ed25519 |
+| `server.js` | Titik masuk: init Firebase & Midtrans, middleware, mount router, banner, heartbeat |
+| `lib/konteks.js` | Konteks bersama: `db`, logger, kunci Ed25519, pembatas laju, `loadOrderForCharge` |
+| `routes/publik.js` | `/` dan `/public-keys` |
+| `routes/transaksi.js` | `/create-transaction` dan `/checkout-atomic` |
+| `routes/pembayaran.js` | `/create-va`, `/create-gopay`, `/create-qris`, `/poll-payment` |
+| `routes/webhook.js` | `/midtrans-webhook` — verifikasi SHA-512 dan `timingSafeEqual` |
+| `routes/pesanan.js` | `/check-status/:orderId`, `/settle-dev` |
+| `routes/tiket.js` | `/sync-offline-scans` — idempoten per `scanId` |
+| `routes/akun.js` | `/notify-event`, `/validate-promo` |
+| `routes/promo.js` | `/admin/promo`, `/admin/promos`, `/admin/promo/:id` |
+| `routes/refund.js` | `/request-refund`, `/admin/refunds`, approve/reject |
+| `routes/invoice.js` | `/invoice/:orderId` |
+| `routes/penyapu.js` | `sapuReservasiKedaluwarsa`, `/sweep-expired` |
 | `perhitungan_harga.js` | Satu sumber rumus harga: subtotal, diskon, pajak 10%, biaya layanan 5% + Rp 5.000 |
+| `validasi_pesanan.js` | Kepemilikan pesanan, batas jumlah tiket, hitung ulang harga |
 | `auth_admin.js` | Penjaga rute `/admin/*`: verifikasi ID token, lalu cek peran di `users/{uid}` |
-| `keamanan_http.js` | Header keamanan dan pembatas laju per IP. Tanpa dependency |
-| `token_uji.js` | Pembuat ID token untuk skrip uji, karena rute kini butuh login |
-| `logger.js` | Tampilan konsol. Tanpa dependency, warna mati otomatis saat output masuk berkas |
+| `keamanan_http.js` | Header keamanan dan pembatas laju per UID. Tanpa dependensi |
+| `token_uji.js` | Pembuat ID token untuk skrip uji |
+| `logger.js` | Tampilan konsol. Tanpa dependensi, warna mati otomatis saat output ke berkas |
 | `notifikasi.js` | Satu jalur untuk inbox Firestore dan push FCM |
 | `pengumuman.js` | Pengumuman manual ke pengguna |
 | `start_tunnel.js` | Nyalakan server, buka tunnel, simpan alamat publik ke Firestore |
@@ -452,125 +418,58 @@ node pengumuman.js "Judul" "Isi" --email=<email>    # ke satu user
 node pengumuman.js --help                           # bantuan lengkap
 ```
 
-Di Windows bisa juga lewat `PENGUMUMAN.bat` yang menyediakan menu.
-
----
-
-## Pengujian
-
-Bukan jest. Skrip manual yang dijalankan satu per satu, masing-masing mencetak hasil lalu keluar.
-
-### Uji yang tidak butuh Firebase
-
-```bash
-node test_perhitungan_harga.js
-```
-
-Menguji rumus harga secara murni: subtotal, diskon persen dan nominal, pajak, biaya layanan, pembulatan, serta normalisasi kosakata lama (`persen`/`nominal` ↔ `percentage`/`fixed`). **20 kasus, 0 gagal.**
-
-### Uji yang butuh Firebase dan token
-
-```bash
-node test_sweep_reservasi.js    # stok dilepas setelah 5 menit
-node test_sweep_otomatis.js     # penyapu berjalan sendiri, bukan hanya endpoint
-node test_settle_stok.js        # potong dan lepas stok tidak pernah dobel
-node test_refund_flow.js        # pengajuan sampai keputusan admin
-node test_notifikasi.js         # inbox Firestore
-node test_push.js               # push FCM
-```
-
-Semuanya butuh `FIREBASE_WEB_API_KEY` di `.env` karena rutenya dijaga token. Ambil dari Firebase Console → **Project settings** → **Web API Key**.
-
-`test_refund_flow.js` menguji rute `/admin/*`, jadi butuh dua hal: `FIREBASE_WEB_API_KEY` terisi **dan** minimal satu user ber-role `admin`. Tanpa keduanya skrip berhenti dengan pesan `LEWATI`, bukan gagal.
-
-### Audit keamanan
-
-```bash
-node uji_keamanan.js                              # audit statis
-node uji_keamanan.js --live http://localhost:3000 # tembak payload ke backend
-```
-
-Memeriksa kredensial tertanam, rute tanpa penjaga, dan pola injeksi. Jalankan sebelum setiap rilis.
-
-### Pratinjau tampilan konsol
-
-```bash
-node preview_tampilan.js                # tanpa warna bila output bukan terminal
-FORCE_COLOR=1 node preview_tampilan.js  # paksa warna
-```
-
----
-
-## Pemecahan Masalah
-
-| Gejala | Sebab | Solusi |
-|---|---|---|
-| `Cannot find module 'firebase-admin'` | Dependency belum dipasang | `npm install` |
-| Server mati dengan pesan service account | `serviceAccountKey.json` tidak ada atau path salah | Periksa `FIREBASE_SERVICE_ACCOUNT` di `.env` |
-| `EADDRINUSE :3000` | Port dipakai proses lain | `taskkill /PID <pid> /F`, atau ubah `PORT` |
-| Aplikasi menampilkan "server belum siap" | Dokumen `app_config/backend` kosong atau tunnel mati | Jalankan `npm run tunnel`, pastikan field `url` terisi |
-| Tunnel jalan tapi webhook tidak masuk | URL notifikasi di dashboard Midtrans masih alamat lama | Perbarui **Payment Notification URL** setiap tunnel berganti |
-| Scanner menolak semua tiket (`INVALID`) | `ED25519_KEY_ID` backend tidak ada di `publicKeyRing` aplikasi | Samakan `keyId`, tempel kunci publik yang benar, rilis ulang APK |
-| Rute `/admin/*` menjawab `401` | Token tidak dikirim, kedaluwarsa, atau `role` bukan admin | Kirim header `Authorization: Bearer …`, cek `users/{uid}.role` |
-| Rute `/admin/*` menjawab `403` | Token sah tapi perannya bukan `admin`/`super_admin` | Ubah `role` di Firestore |
-| `settle-dev` menjawab `403` | `MIDTRANS_IS_PRODUCTION=true` | Set `false` untuk Sandbox |
-| QRIS gagal dengan HTTP 500 | Field `qris.acquirer` terisi | Kosongkan field itu |
-| Skrip uji mencetak `LEWATI` | `FIREBASE_WEB_API_KEY` kosong | Isi di `.env` |
-| Semua permintaan tampak dari `127.0.0.1` | Proxy tidak dipercaya | Sudah ditangani: `app.set('trust proxy', true)` |
-| `cloudflared.exe` tidak ditemukan | Berkas belum diunduh | Unduh dari Cloudflare, taruh di folder ini |
-
-### Melihat log
-
-Server menulis log ke konsol. Untuk menyimpan ke berkas:
-
-```bash
-npm start > backend.log 2>&1     # macOS / Linux
-npm start > backend.log 2>&1     # Windows PowerShell
-```
-
-`LOG_VERBOSE=1` di `.env` menaikkan tingkat detail log. Berkas `*.log` sudah masuk `.gitignore`.
-
 ---
 
 ## Keamanan
 
-| Area | Penanganan |
+### Yang sudah diterapkan
+
+| Lapisan | Bentuk |
 |---|---|
-| Rahasia | `.env`, `serviceAccountKey.json`, `cloudflared.exe`, `config.yml`, dan `*.log` masuk `.gitignore` |
-| Webhook | Signature SHA512 diverifikasi sebelum status pesanan diubah, dibandingkan dengan `timingSafeEqual`. Tanda tangan salah dijawab `403` |
-| Rute pengguna | `wajibPengguna`: ID token Firebase wajib sah |
-| Rute admin | `wajibAdmin`: token sah **dan** `role` di `users/{uid}` bernilai `admin` atau `super_admin` |
-| Identitas | Diambil dari token, bukan dari `userId` di body |
-| Tiket | Ditandatangani Ed25519, diverifikasi di HP tanpa bertanya ke server |
-| Kunci privat | Hanya ada di `.env`. Repo ini tidak menyimpan kunci apa pun |
-| Body | JSON dibatasi 100 KB |
-| Pembatas laju | 60/menit rute admin, 120/menit webhook, 30/menit pembuatan transaksi |
-| Header | Header keamanan dipasang `keamanan_http.js` tanpa dependency tambahan |
-| Akses konfigurasi | Dokumen `app_config/backend` hanya dibuka untuk pengguna yang sudah login lewat Firestore Rules |
-| Audit | `uji_keamanan.js` memeriksa kredensial tertanam, rute tanpa penjaga, dan pola injeksi |
+| Autentikasi | Firebase ID token diverifikasi `admin.auth().verifyIdToken()` |
+| Otorisasi | Peran dibaca dari `users/{uid}` di Firestore, bukan dari klaim token |
+| Kepemilikan | Setiap rute pesanan memeriksa `userId` sebelum menyentuh data |
+| Integritas nominal | Harga dihitung ulang dari database pada semua rute tagihan |
+| Integritas webhook | SHA-512 + `timingSafeEqual` + pencocokan `gross_amount` |
+| Idempotensi | Webhook, scan offline, approve refund, potong stok |
+| Konkurensi | `runTransaction` untuk semua mutasi stok |
+| Pembatas laju | Per UID, dipasang setelah autentikasi |
+| Ukuran body | `express.json({ limit: '100kb' })` |
+| Header | `headerKeamanan` tanpa dependensi |
+| Kunci tiket | Ed25519; kunci privat hanya di `.env`, kunci publik lewat `/public-keys` |
+| Rahasia | `.env` dan service account masuk `.gitignore`; tidak pernah ada di riwayat git |
 
-### Kalau kunci pernah bocor
+### Yang belum
 
-Menghapus kunci dari berkas **tidak** menghapusnya dari riwayat git. Langkah yang benar:
-
-1. Rotasi kunci di dashboard Midtrans (atau Firebase, untuk service account).
-2. Perbarui `.env`.
-3. Kalau kunci sempat ter-commit, bersihkan riwayat dengan `git filter-repo` atau anggap repo itu sudah publik dan rotasi adalah satu-satunya pertahanan.
+- **Pembatas laju disimpan di memori** — hilang saat restart, tidak berbagi
+  antar instance. Butuh Redis untuk skala lebih dari satu proses.
+- **CORS terbuka untuk semua origin** — wajar untuk API publik tanpa cookie,
+  tetapi perlu dipersempit bila kelak ada permukaan berbasis cookie.
+- **Pengembalian dana manual** — approve refund mengubah status dan memulihkan
+  stok, tetapi uang dikembalikan admin di luar sistem.
 
 ---
 
 ## Batasan yang Diketahui
 
-1. **Firestore Spark** membatasi 20.000 tulis dan 50.000 baca per hari. Cukup untuk demo, tidak untuk produksi.
-2. **Quick Tunnel berganti alamat** setiap kali dijalankan ulang. Aplikasi membaca alamat terbaru dari Firestore, tapi **webhook di dashboard Midtrans harus diperbarui manual**.
-3. **Satu instance, tanpa antrean.** Cukup untuk demo, bukan untuk lonjakan penjualan.
-4. **Pembatas laju disimpan di memori.** Kalau proses restart, hitungannya kembali dari nol. Beberapa instance tidak berbagi hitungan.
-5. **Belum ada rekonsiliasi otomatis.** `reconcile_refund_orders.js` masih dijalankan manual.
-6. **Sandbox, bukan uang nyata.** Tidak ada settlement dan tidak ada rekonsiliasi bank.
-7. **`cloudflared.exe` tidak ikut repo** karena ukurannya sekitar 55 MB. Harus diunduh sendiri.
+Ditulis apa adanya, bukan disembunyikan.
+
+1. **Validasi offline hanya menjamin keaslian, bukan keunikan.** Bila dua
+   gerbang sama-sama offline dan menerima tiket yang sama, keduanya akan
+   meloloskan. Ini batas fisik sistem tanpa jaringan.
+2. **Pembatas laju tidak tahan restart.** Hitungan ada di memori proses.
+3. **Harga mengikuti nilai terbaru di database.** Bila admin mengubah harga di
+   tengah transaksi, pesanan memakai harga terbaru. Solusinya adalah menyimpan
+   `hargaSatuan` pada dokumen pesanan saat pembuatan.
+4. **Uji E2E butuh `FIREBASE_WEB_API_KEY`.** Tanpa itu, lima skrip berhenti
+   dengan pesan `LEWATI`.
+5. **Tidak ada pemantauan terpusat.** Log hanya ke konsol; tidak ada
+   pengumpulan metrik atau penelusuran terdistribusi.
+6. **Tunnel Cloudflare berubah alamat tiap sesi.** Untuk produksi, alamat
+   publik perlu permanen dan webhook Midtrans didaftarkan ulang.
 
 ---
 
 ## Lisensi
 
-MIT. Lihat [LICENSE](LICENSE).
+[MIT](LICENSE)
