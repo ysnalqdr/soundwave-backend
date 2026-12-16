@@ -6,3 +6,4 @@ serviceAccountKey.min.json
 cloudflared.exe
 *.log
 config.yml
+url.txt
