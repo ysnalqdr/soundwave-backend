@@ -6,7 +6,9 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",
-    "tunnel": "node start_tunnel.js"
+    "tunnel": "node start_tunnel.js",
+    "test": "node test_perhitungan_harga.js && node uji_validasi_pesanan.js && node uji_penjaga_keamanan.js",
+    "check": "node --check server.js"
   },
   "dependencies": {
     "cors": "^2.8.5",
